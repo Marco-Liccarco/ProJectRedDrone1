@@ -29,13 +29,20 @@ Twist randomTwist(double vmax)
 
 int main()
 {
-    int serial = init("/dev/ttyUSB0", 230400);
+    
+    int serialStatus = initSerial("/dev/ttyUSB0");  //imposta la porta seriale corretta per 
+    // il tuo sistema, ad esempio "/dev/ttyUSB0" o "/dev/ttyACM0" su Linux,
+    //  o "COM3" su Windows e la velocità di baud sara automaticamente impostata a 
+    // 420000 per CRSF
     const double vmax = 27.0; // velocità massima per la mappatura throttle m/s
 
-    if(serial < 0){
+
+    if(serialStatus != 0){
         cout << "Errore apertura seriale\n";
         return 1;
     }
+
+
 
     while(true){
     // legge da JSON linear e angular.z
@@ -52,7 +59,7 @@ int main()
     // genera canali e pacchetto CRSF
     vector<uint16_t> channels = twistToChannels(t, true, arm);
     vector<uint8_t> packet    = buildCRSF(channels);
-    sendPacket(serial, packet);
+    sendPacket(packet);
     // stampa il pacchetto in esadecimale
 
     cout << endl << "CRSF packet:\n";
@@ -64,6 +71,5 @@ int main()
     usleep(4000);
 
     }
-    close(serial);
     return 0;
 }

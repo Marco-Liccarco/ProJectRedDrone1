@@ -1,6 +1,5 @@
-#ifndef CRSF_H //qui chat mi ha fatto notare mentre aggiungevo i commenti
-#define CRSF_H//che questo header poteva essere incluso più volte, 
-// quindi mi ha aggiunto queste due righe per evitare errori di compilazione
+#ifndef CRSF_H
+#define CRSF_H
 
 #include <vector>
 #include <string>
@@ -9,9 +8,11 @@
 #include <iostream>
 #include <fcntl.h>      // open()
 #include <unistd.h>     // read(), write(), close()
-#include <termios.h>    // configurazione seriale
 #include <string.h>
 #include <errno.h>
+
+// libreria esterna seriale
+#include "serialib.h"
 
 // struttura per i valori Twist
 using namespace std;
@@ -20,24 +21,56 @@ struct Twist
     double linear[3];
     double angular[3];
 };
+
+// -----------------------
+// LETTURA TWIST
+// -----------------------
 // legge twist.json da file
 Twist readTwist(const string &filename);
 
-// converte Twist + ARM in canali CRSF (11bit)
+// -----------------------
+// FILTRO VELOCITA
+// -----------------------
+// filtra velocità vx/vy per evitare scatti
 void filterVelocity(double &vx, double &vy);
-vector<uint16_t> twistToChannels(const Twist &t, bool arm, bool usefilter);
+
+// -----------------------
+// CONVERSIONE TWIST → CANALI CRSF
+// -----------------------
+// converte Twist + ARM in canali CRSF (11bit)
+vector<uint16_t> twistToChannels(const Twist &t, bool arm, bool use_filter);
+
+// funzione helper per throttle lineare
 static uint16_t computeThrottle(double linear_x, double vmax);
-int init(const std::string &portname, int baudrate);
-bool sendPacket(int serial_port, const vector<uint8_t> &packet);
-// compressione 11 bit dei 16 canali
+
+// -----------------------
+// SERIAL INIT CON SERIALIB
+// -----------------------
+// inizializza seriale a 420000 baud usando serialib
+int initSerial(const string &portname);
+
+// -----------------------
+// INVIO PACCHETTO
+// -----------------------
+// invia pacchetto CRSF tramite serialib
+bool sendPacket(const vector<uint8_t> &packet);
+
+// -----------------------
+// COMPRESSIONE CANALI
+// -----------------------
+// packing 11 bit dei 16 canali
 vector<uint8_t> packChannels(const vector<uint16_t> &ch);
 
+// -----------------------
+// CRC
+// -----------------------
 // calcola CRC8 per il pacchetto CRSF
 uint8_t crc8(const vector<uint8_t> &data);
 
+// -----------------------
+// BUILD PACCHETTO CRSF
+// -----------------------
 // costruisce pacchetto completo CRSF
 vector<uint8_t> buildCRSF(const vector<uint16_t> &channels);
-
-
 
 #endif // CRSF_H

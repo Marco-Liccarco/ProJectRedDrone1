@@ -1,5 +1,5 @@
+// legge linear e angular.z dal JSON
 #include "crsf.h"
-
 
 // libreria JSON singolo header
 #include <nlohmann/json.hpp>
@@ -13,15 +13,15 @@
 
 //rm -rf build && cmake -B build && cmake --build build && cd build/ && ./test_crsf 
 
-// legge linear e angular.z dal JSON
-#include <termios.h>
-#include <unistd.h>
-#include <fcntl.h>
-#include <string.h>
-#include <iostream>
-#include <cmath>
-using namespace std;
+#include "serialib.h"  // libreria esterna: https://github.com/imabot2/serialib
 
+#include <iostream>
+#include <vector>
+#include <cmath>
+#include <fstream>
+#include <nlohmann/json.hpp>
+
+using namespace std;
 
 // -----------------------
 // PARAMETRI DRONE
@@ -36,61 +36,21 @@ static double filtered_vy = 0;
 
 const double FILTER = 0.2;
 const double MAX_ACCEL = 0.3;
+// -----------------------
+// SERIAL INIT CON SERIALIB
+// -----------------------
+serialib serial;
 
-int init(const std::string &portname, int baudrate)
-{
-    int fd = open(portname.c_str(), O_RDWR | O_NOCTTY | O_SYNC);
-    if (fd < 0) {
-        std::cout << "Errore apertura porta: " << strerror(errno) << "\n";
+int initSerial(const string &portname) {
+    // 420000 baud rate
+    int ret = serial.openDevice(portname.c_str(), 416000);
+    if(ret != 1) {
+        cerr << "Errore apertura seriale " << portname << " codice: " << ret << "\n";
         return -1;
     }
-
-    struct termios tty;
-    
-    memset(&tty, 0, sizeof tty);
-
-    if (tcgetattr(fd, &tty) != 0) {
-        std::cout << "tcgetattr fallita: " << strerror(errno) << "\n";
-        close(fd);
-        return -1;
-    }
-
-    // Imposta la velocità
-    speed_t speed;
-    switch (baudrate) {
-        case 9600:   speed = B9600;   break;
-        case 19200:  speed = B19200;  break;
-        case 38400:  speed = B38400;  break;
-        case 57600:  speed = B57600;  break;
-        case 115200: speed = B115200; break;
-        case 230400: speed = B230400; break;
-        default:     speed = B115200;
-    }
-    cfsetospeed(&tty, speed);
-    cfsetispeed(&tty, speed);
-
-    // Configura l’UART: 8 bit, no parity, 1 stop bit
-    tty.c_cflag = (tty.c_cflag & ~CSIZE) | CS8;  // 8 bit
-    tty.c_cflag &= ~PARENB;                      // no parity
-    tty.c_cflag &= ~CSTOPB;                      // 1 stop bit
-    tty.c_cflag &= ~CRTSCTS;                     // no flow control
-    tty.c_cflag |= (CLOCAL | CREAD);             // abilita RX e ignora modem control
-
-    // Raw mode: nessuna elaborazione input/output
-    tty.c_lflag &= ~(ICANON | ECHO | ECHOE | ISIG);
-    tty.c_iflag &= ~(IXON | IXOFF | IXANY);
-    tty.c_oflag &= ~OPOST;
-
-    // Applica impostazioni
-    tcflush(fd, TCIFLUSH);
-    if (tcsetattr(fd, TCSANOW, &tty) != 0) {
-        std::cout << "tcsetattr fallita: " << strerror(errno) << "\n";
-        close(fd);
-        return -1;
-    }
-
-    return fd;
+    return 0;
 }
+
 
 
 Twist readTwist(const string &filename)
@@ -273,17 +233,18 @@ vector<uint8_t> packChannels(const vector<uint16_t> &ch)
     return payload;
 }
 
-bool sendPacket(int serial_port, const vector<uint8_t> &packet)
-{
-    int n = write(serial_port, packet.data(), packet.size());
-
-    if(n < 0){
-        std::cout << "Errore scrittura seriale\n";
+bool sendPacket(const vector<uint8_t> &packet) {
+    if (packet.empty()) return false;
+    
+    int n = serial.writeBytes(packet.data(), packet.size());
+    
+    if(n != (int)packet.size()) {
+        cerr << "Errore scrittura seriale: inviati " << n << " di " << packet.size() << " byte\n";
         return false;
     }
-
     return true;
 }
+
 
 // CRC8 standard usato da CRSF
 //preso da https://github.com/tbs-fpv/tbs-crsf-spec/blob/main/crsf.md#crc

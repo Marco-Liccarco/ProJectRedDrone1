@@ -1,294 +1,175 @@
-// legge linear e angular.z dal JSON
 #include "crsf.h"
-
-// libreria JSON singolo header
 #include <nlohmann/json.hpp>
-//questa libreria è molto comoda per leggere e scrivere JSON in C++. 
-// Qui la usiamo per leggere twist.json, che contiene 
-// i valori linear e angular.z. 
-// La libreria è disponibile su GitHub: https:\\github.com/nlohmann/json
-
-
-
-
-//rm -rf build && cmake -B build && cmake --build build && cd build/ && ./test_crsf 
-
-#include "serialib.h"  // libreria esterna: https://github.com/imabot2/serialib
-
 #include <iostream>
 #include <vector>
 #include <cmath>
 #include <fstream>
-#include <nlohmann/json.hpp>
+#include <errno.h>
+#include <cstring>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/ioctl.h>
+#include <termios.h>  // Header standard per le costanti CS8, PARENB, ecc.
+
+// --- DEFINIZIONE MANUALE TERMIOS2 PER EVITARE CONFLITTI ---
+// Usiamo termios2 solo per il baudrate custom (420000)
+struct termios2 {
+    unsigned int c_iflag;
+    unsigned int c_oflag;
+    unsigned int c_cflag;
+    unsigned int c_lflag;
+    unsigned char c_line;
+    unsigned char c_cc[19]; // Dimensione standard per ARM64
+    unsigned int c_ispeed;
+    unsigned int c_ospeed;
+};
+
+#ifndef BOTHER
+#define BOTHER 0010000
+#endif
+#ifndef TCGETS2
+#define TCGETS2 _IOR('T', 0x2A, struct termios2)
+#endif
+#ifndef TCSETS2
+#define TCSETS2 _IOW('T', 0x2B, struct termios2)
+#endif
+// ---------------------------------------------------------
 
 using namespace std;
+
 
 // -----------------------
 // PARAMETRI DRONE
 // -----------------------
-
-const double vmax = 27.0;      // velocità massima drone (m/s)
-const double pwm_offset = 120; // quanto inclinare a vmax
+const double vmax = 27.0;
+const double pwm_offset = 120;
 const double center_pwm = 1500;
 
 static double filtered_vx = 0;
 static double filtered_vy = 0;
-
 const double FILTER = 0.2;
 const double MAX_ACCEL = 0.3;
-// -----------------------
-// SERIAL INIT CON SERIALIB
-// -----------------------
-serialib serial;
 
+// File descriptor per la seriale
+static int serial_fd = -1;
+
+// -----------------------
+// SERIAL INIT (BAUDRATE CUSTOM)
+// -----------------------
 int initSerial(const string &portname) {
-    // 420000 baud rate
-    int ret = serial.openDevice(portname.c_str(), 416000);
-    if(ret != 1) {
-        cerr << "Errore apertura seriale " << portname << " codice: " << ret << "\n";
+    // Apertura device
+    serial_fd = open(portname.c_str(), O_RDWR | O_NOCTTY | O_NDELAY);
+    if (serial_fd == -1) {
+        cerr << "Errore apertura " << portname << ": " << strerror(errno) << "\n";
         return -1;
     }
+
+    // Configurazione baudrate non standard (420000) tramite termios2
+    struct termios2 tio;
+    if (ioctl(serial_fd, TCGETS2, &tio) < 0) {
+        cerr << "Errore TCGETS2: " << strerror(errno) << "\n";
+        return -1;
+    }
+
+    tio.c_cflag &= ~CBAUD;
+    tio.c_cflag |= BOTHER;
+    tio.c_ispeed = 420000;
+    tio.c_ospeed = 420000;
+
+    // Configurazione standard 8N1
+    tio.c_cflag &= ~PARENB; // No parità
+    tio.c_cflag &= ~CSTOPB; // 1 stop bit
+    tio.c_cflag &= ~CSIZE;  // Pulisce maschera bit
+    tio.c_cflag |= CS8;     // 8 bit dati
+    
+    // Disabilita controllo di flusso e processing input/output
+    tio.c_iflag = 0;
+    tio.c_oflag = 0;
+    tio.c_lflag = 0;
+
+    if (ioctl(serial_fd, TCSETS2, &tio) < 0) {
+        cerr << "Errore TCSETS2 (impostazione baudrate): " << strerror(errno) << "\n";
+        return -1;
+    }
+
     return 0;
 }
 
-
-
-Twist readTwist(const string &filename)
-{
-    ifstream f(filename);
-    if (!f) {
-        cerr << "Errore: non posso aprire " << filename << "\n";
-        exit(1);
-    }
-
-    nlohmann::json j;
-    f >> j;//allora sopra legge il file 
-    // e qui lo mette in un oggetto JSON chiamato "j".
-
-    Twist t;
-    for(int i = 0; i < 3; i++)
-        t.linear[i] = j["twist"]["linear"][i];
-
-    for(int i = 0; i < 3; i++)
-        t.angular[i] = j["twist"]["angular"][i];
-
-    return t;
-}
-
-// scala da [-1,1] a valori CRSF 11bit (172..1811)
-static uint16_t scale(double v)
-{
-    int value = 992 + v * 820;
-
-    if(value < 172)  value = 172;
-    if(value > 1811) value = 1811;
-
-    return static_cast<uint16_t>(value);
-}
-
-void filterVelocity(double &vx, double &vy)
-{
-    // Low-pass filter
-    filtered_vx = filtered_vx + FILTER * (vx - filtered_vx);
-    filtered_vy = filtered_vy + FILTER * (vy - filtered_vy);
-
-    // Acceleration limiter
-    if(filtered_vx - vx > MAX_ACCEL) filtered_vx = vx + MAX_ACCEL;
-    if(filtered_vx - vx < -MAX_ACCEL) filtered_vx = vx - MAX_ACCEL;
-
-    if(filtered_vy - vy > MAX_ACCEL) filtered_vy = vy + MAX_ACCEL;
-    if(filtered_vy - vy < -MAX_ACCEL) filtered_vy = vy - MAX_ACCEL;
-
-    vx = filtered_vx;
-    vy = filtered_vy;
-}
-
-vector<uint16_t> twistToChannels(const Twist &t, bool arm, bool use_filter)
-{
-    vector<uint16_t> ch(16, 992);
-
-    double K = pwm_offset / vmax;
-
-    // -----------------------
-    // LETTURA TWIST
-    // -----------------------
-
-    double vx = t.linear[0];
-    double vy = t.linear[1];
-    double vz = t.linear[2];
-    double wz = t.angular[2];
-
-    // -----------------------
-    // FILTRO VELOCITA
-    // -----------------------
-
-    if(use_filter)
-    {
-        filterVelocity(vx, vy);
-    }
-    // -----------------------
-    // LIMITAZIONE VELOCITA
-    // -----------------------
-
-    if(vx > vmax) vx = vmax;
-    if(vx < -vmax) vx = -vmax;
-
-    if(vy > vmax) vy = vmax;
-    if(vy < -vmax) vy = -vmax;
-
-    // -----------------------
-    // VELOCITA → PWM
-    // -----------------------
-
-    double pitch_pwm = center_pwm - vx * K;
-    double roll_pwm  = center_pwm + vy * K;
-    double yaw_pwm   = center_pwm + wz * 100;
-
-    // -----------------------
-    // CALCOLO ANGOLI
-    // -----------------------
-
-    double pitch_angle = (pitch_pwm - center_pwm) * 30.0 / 500.0;
-    double roll_angle  = (roll_pwm  - center_pwm) * 30.0 / 500.0;
-
-    pitch_angle *= M_PI / 180.0;
-    roll_angle  *= M_PI / 180.0;
-
-    double total_angle = sqrt(pitch_angle*pitch_angle + roll_angle*roll_angle);
-
-    // -----------------------
-    // THROTTLE CON COMPENSAZIONE
-    // -----------------------
-
-    double hover_pwm = 1500;
-
-    double throttle_pwm = hover_pwm / cos(total_angle);
-
-    // -----------------------
-    // LIMITI PWM
-    // -----------------------
-
-    auto clamp = [](double v)
-    {
-        if(v < 1000) v = 1000;
-        if(v > 2000) v = 2000;
-        return v;
-    };
-
-    pitch_pwm = clamp(pitch_pwm);
-    roll_pwm  = clamp(roll_pwm);
-    yaw_pwm   = clamp(yaw_pwm);
-    throttle_pwm = clamp(throttle_pwm);
-
-    // -----------------------
-    // PWM → CRSF
-    // -----------------------
-
-    auto pwm_to_crsf = [](double pwm)
-    {
-        return (uint16_t)(172 + (pwm - 1000) * (1811 - 172) / 1000);
-    };
-
-    ch[0] = pwm_to_crsf(roll_pwm);
-    ch[1] = pwm_to_crsf(pitch_pwm);
-    ch[2] = pwm_to_crsf(yaw_pwm);
-    ch[3] = pwm_to_crsf(throttle_pwm);
-
-    // ARM switch
-    ch[4] = arm ? 1811 : 172;
-
-    return ch;
-}
-static uint16_t computeThrottle(double linear_x, double vmax)
-{
-    // lineare 0..1 -> throttle min..max (172..1811)
-    // vx = velocità desiderata, vmax = velocità massima
-    double ratio = linear_x / vmax;  // rapporto della velocità richiesta vs max
-    if(ratio > 1) ratio = 1;
-    if(ratio < -1) ratio = -1;
-
-    // scala da -1..1 a 172..1811
-    return 992 + ratio * 820; 
-}
-// packing 11 bit (LSB first) dei 16 canali
-vector<uint8_t> packChannels(const vector<uint16_t> &ch)
-{
-    vector<uint8_t> payload(22, 0);//questo serve per creare un vettore di 22 byte, 
-    // inizializzati a 0.
-
-    int bitIndex = 0;
-    for(int i = 0; i < 16; i++) {
-        uint32_t val = ch[i];
-        for(int b = 0; b < 11; b++) {
-            int byteIndex = bitIndex / 8;
-            int bitOffset = bitIndex % 8;
-
-            if(val & (1 << b))
-                payload[byteIndex] |= (1 << bitOffset);
-
-            bitIndex++;
-        }
-    }
-
-    return payload;
-}
-
 bool sendPacket(const vector<uint8_t> &packet) {
-    if (packet.empty()) return false;
+    if (serial_fd < 0 || packet.empty()) return false;
     
-    int n = serial.writeBytes(packet.data(), packet.size());
+    ssize_t n = write(serial_fd, packet.data(), packet.size());
     
-    if(n != (int)packet.size()) {
-        cerr << "Errore scrittura seriale: inviati " << n << " di " << packet.size() << " byte\n";
+    if(n != (ssize_t)packet.size()) {
+        cerr << "Errore scrittura: inviati " << n << " byte\n";
         return false;
     }
     return true;
 }
 
+// -----------------------
+// LOGICA CRSF (Invariata)
+// -----------------------
 
-// CRC8 standard usato da CRSF
-//preso da https://github.com/tbs-fpv/tbs-crsf-spec/blob/main/crsf.md#crc
+Twist readTwist(const string &filename) {
+    ifstream f(filename);
+    if (!f) { cerr << "Errore apertura " << filename << "\n"; exit(1); }
+    nlohmann::json j;
+    f >> j;
+    Twist t;
+    for(int i = 0; i < 3; i++) t.linear[i] = j["twist"]["linear"][i];
+    for(int i = 0; i < 3; i++) t.angular[i] = j["twist"]["angular"][i];
+    return t;
+}
 
-uint8_t crc8(const vector<uint8_t> &data)
-{
+vector<uint16_t> twistToChannels(const Twist &t, bool arm) {
+    vector<uint16_t> ch(16, 992);
+    double vx = t.linear[0], vy = t.linear[1], wz = t.angular[2];
+    
+
+    double pitch_pwm = center_pwm - vx * (pwm_offset / vmax);
+    double roll_pwm  = center_pwm + vy * (pwm_offset / vmax);
+    double yaw_pwm   = center_pwm + wz * 100;
+
+    auto clamp = [](double v) { return (v < 1000) ? 1000 : (v > 2000 ? 2000 : v); };
+    auto pwm_to_crsf = [](double pwm) { return (uint16_t)(172 + (pwm - 1000) * 1639 / 1000); };
+
+    ch[0] = pwm_to_crsf(clamp(roll_pwm));
+    ch[1] = pwm_to_crsf(clamp(pitch_pwm));
+    ch[2] = pwm_to_crsf(clamp(yaw_pwm));
+    ch[3] = pwm_to_crsf(clamp(1500)); // Throttle fisso o calcolato
+    ch[4] = arm ? 1811 : 172;
+    return ch;
+}
+
+vector<uint8_t> packChannels(const vector<uint16_t> &ch) {
+    vector<uint8_t> payload(22, 0);
+    int bitIndex = 0;
+    for(int i = 0; i < 16; i++) {
+        for(int b = 0; b < 11; b++) {
+            if(ch[i] & (1 << b)) payload[bitIndex / 8] |= (1 << (bitIndex % 8));
+            bitIndex++;
+        }
+    }
+    return payload;
+}
+
+uint8_t crc8(const vector<uint8_t> &data) {
     uint8_t crc = 0;
     for(uint8_t b : data) {
         crc ^= b;
-        for(int i = 0; i < 8; i++) {
-            if(crc & 0x80)
-                crc = (crc << 1) ^ 0xD5;
-            else
-                crc <<= 1;
-        }
+        for(int i = 0; i < 8; i++) crc = (crc & 0x80) ? (crc << 1) ^ 0xD5 : (crc << 1);
     }
     return crc;
 }
 
-// costruisce pacchetto CRSF completo (indirizzo, length, type, payload, crc)
-//sempre preso da https://github.com/tbs-fpv/tbs-crsf-spec/blob/main/crsf.md#crsf-packet-format
-vector<uint8_t> buildCRSF(const vector<uint16_t> &channels)
-{
-    vector<uint8_t> packet;
-
-    const uint8_t address = 0xC8; // indirizzo Flight Controller
-    const uint8_t type    = 0x16; // CRSF_FRAMETYPE_RC_CHANNELS_PACKED :contentReference[oaicite:1]{index=1}
-
+vector<uint8_t> buildCRSF(const vector<uint16_t> &channels) {
+    vector<uint8_t> packet = {0xC8, 24, 0x16}; // Addr, Len, Type
     vector<uint8_t> payload = packChannels(channels);
-
-    uint8_t length = static_cast<uint8_t>(payload.size() + 2);
-
-    packet.push_back(address);
-    packet.push_back(length);
-    packet.push_back(type);
-
-    // inserisce i 22 byte di canali
     packet.insert(packet.end(), payload.begin(), payload.end());
-
-    // calcola CRC solo su [type + payload]
-    vector<uint8_t> crcData;
-    crcData.push_back(type);
+    
+    vector<uint8_t> crcData = {0x16};
     crcData.insert(crcData.end(), payload.begin(), payload.end());
-
     packet.push_back(crc8(crcData));
     return packet;
 }

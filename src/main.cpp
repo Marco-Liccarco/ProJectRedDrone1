@@ -1,75 +1,74 @@
 #include <iostream>
-#include "crsf.h"
-
-
+#include <vector>
 #include <random>
 #include <ctime>
+#include <unistd.h> // Per usleep
+#include "crsf.h"
 
 using namespace std;
 
-Twist randomTwist(double vmax)
-{
+// Funzione per generare Twist casuali per il test
+Twist randomTwist(double vmax) {
     static std::default_random_engine eng(time(NULL));
-
     std::uniform_real_distribution<double> vel(-vmax, vmax);
     std::uniform_real_distribution<double> yaw(-1.0, 1.0);
 
     Twist t;
-
     t.linear[0] = vel(eng);   // vx
     t.linear[1] = vel(eng);   // vy
     t.linear[2] = vel(eng);   // vz
-
     t.angular[0] = 0;
     t.angular[1] = 0;
     t.angular[2] = yaw(eng);  // yaw rate
-
     return t;
 }
 
-int main()
-{
+int main() {
+    // Inizializza la seriale nativa a 420000 baud
+    // Su RPi 5, /dev/ttyAMA10 usa GPIO 8 (TX) e 9 (RX)
+    int serialStatus = initSerial("/dev/ttyAMA0");
     
-    int serialStatus = initSerial("/dev/ttyUSB0");  //imposta la porta seriale corretta per 
-    // il tuo sistema, ad esempio "/dev/ttyUSB0" o "/dev/ttyACM0" su Linux,
-    //  o "COM3" su Windows e la velocità di baud sara automaticamente impostata a 
-    // 420000 per CRSF
-    const double vmax = 27.0; // velocità massima per la mappatura throttle m/s
+    const double vmax = 27.0; 
 
-
-    if(serialStatus != 0){
-        cout << "Errore apertura seriale\n";
+    if(serialStatus != 0) {
+        // L'errore dettagliato viene già stampato da initSerial in crsf.cpp
         return 1;
     }
 
+    cout << "Seriale aperta correttamente a 420000 baud.\n";
 
+    while(true) {
+        // Per il test usiamo valori casuali
+        Twist t = randomTwist(vmax);
+        
+                // Stampa i valori generati
+        printf("\n--- INVIO DATI TWIST ---\n");
+        printf("Linear:  X: %6.2f | Y: %6.2f | Z: %6.2f\n", t.linear[0], t.linear[1], t.linear[2]);
+        printf("Angular: Z: %6.2f\n", t.angular[2]);
+        printf("------------------------\n");
 
-    while(true){
-    // legge da JSON linear e angular.z
-    //Twist t = readTwist("../twist.json");
+        // Chiedi lo stato di ARM (attenzione: cin blocca il loop)
+       /* bool arm_input;
+        cout << "Inviare pacchetto? (1=Arm, 0=Disarm): ";
+        if (!(cin >> arm_input)) break;*/
 
-    //Twinst generati a caso per test
-    Twist t = randomTwist(vmax);
+        // Genera i 16 canali CRSF (mappati dai valori Twist)
+        // Usiamo arm_input per il canale AUX1 (CH5)
+        vector<uint16_t> channels = twistToChannels(t, true);
 
+        // Costruisce il pacchetto binario con Header, Payload e CRC
+        vector<uint8_t> packet = buildCRSF(channels);
 
-    // chiedi ARM
-    bool arm;
-    cout << "Filter? (1=arm, 0=disarm): ";
-    cin >> arm;
-    // genera canali e pacchetto CRSF
-    vector<uint16_t> channels = twistToChannels(t, true, arm);
-    vector<uint8_t> packet    = buildCRSF(channels);
-    sendPacket(packet);
-    // stampa il pacchetto in esadecimale
+        // Invia il pacchetto sulla seriale /dev/ttyAMA10
+        if (sendPacket(packet)) {
+            cout << "Pacchetto inviato! HEX: ";
+            for(uint8_t b : packet) printf("%02X ", b);
+            cout << endl;
+        }
 
-    cout << endl << "CRSF packet:\n";
-    for(uint8_t b : packet)
-        printf("%02X ", b);
-    cout << endl;
-
-    
-    usleep(4000);
-
+        // Piccolo delay per non saturare la CPU (4ms = 250Hz)
+        usleep(400000);
     }
+
     return 0;
 }

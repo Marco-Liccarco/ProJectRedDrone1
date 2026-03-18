@@ -56,6 +56,8 @@ static int serial_fd = -1;
 // -----------------------
 // SERIAL INIT (BAUDRATE CUSTOM)
 // -----------------------
+
+
 int initSerial(const string &portname) {
     // Apertura device
     serial_fd = open(portname.c_str(), O_RDWR | O_NOCTTY | O_NDELAY);
@@ -122,7 +124,7 @@ Twist readTwist(const string &filename) {
     return t;
 }
 
-vector<uint16_t> twistToChannels(const Twist &t, bool arm) {
+/*vector<uint16_t> twistToChannels(const Twist &t, bool arm) {
     vector<uint16_t> ch(16, 992);
     double vx = t.linear[0], vy = t.linear[1], wz = t.angular[2];
     
@@ -137,10 +139,179 @@ vector<uint16_t> twistToChannels(const Twist &t, bool arm) {
     ch[0] = pwm_to_crsf(clamp(roll_pwm));
     ch[1] = pwm_to_crsf(clamp(pitch_pwm));
     ch[2] = pwm_to_crsf(clamp(yaw_pwm));
-    ch[3] = pwm_to_crsf(clamp(1500)); // Throttle fisso o calcolato
+    ch[3] = pwm_to_crsf(clamp(1500));
     ch[4] = arm ? 1811 : 172;
+    
+    cout << "ch[0]" << ch[0] << endl;
+    cout << "ch[1]" << ch[1] << endl;
+    cout << "ch[2]" << ch[2] << endl;
+    cout << "ch[3]" << ch[3] << endl;
+    cout << "ch[4]" << ch[4] << endl;
+    return ch;
+}*/
+
+#include <cmath>
+#include <vector>
+using namespace std;
+
+vector<uint16_t> twistToChannels(
+    const Twist &t,
+    double vmax,
+    double wmax,
+    double current_yaw,
+    double dt,            // tempo tra chiamate (IMPORTANTISSIMO)
+    bool arm,
+    double ch5,
+    double ch6,
+    double ch7
+)
+{
+    vector<uint16_t> ch(16, 1500);
+
+    const double g = 9.81;
+
+    // -----------------------
+    // PARAMETRI TUNING
+    // -----------------------
+    const double T_hover = 0.5; //throtthe necessaria per l'hover
+    const double kz = 0.3; //guadagno per contrastare la caduta del drone causa gravità
+
+    const double amax_xy = 5.0;   // m/s^2
+    const double amax_z  = 3.0;
+    const double amax_yaw = 2.0;  // rad/s^2
+
+    // -----------------------
+    // STATO (mantiene memoria)
+    // -----------------------
+    static double vx_prev = 0;
+    static double vy_prev = 0;
+    static double vz_prev = 0;
+    static double wz_prev = 0;
+
+    // -----------------------
+    // INPUT ROS (raw)
+    // -----------------------
+    double vx_w = t.linear[0];
+    double vy_w = t.linear[1];
+    double vz   = t.linear[2];
+    double wz   = t.angular[2];
+
+    if (!isfinite(wz)) wz = 0;
+
+    // -----------------------
+    // SOFT LIMIT (tanh)
+    // -----------------------
+    vx_w = vmax * tanh(vx_w / vmax);
+    vy_w = vmax * tanh(vy_w / vmax);
+    vz   = vmax * tanh(vz   / vmax);
+    wz   = wmax * tanh(wz   / wmax);
+
+    // -----------------------
+    // RATE LIMIT (accelerazione)
+    // -----------------------
+    auto rateLimit = [&](double v, double v_prev, double amax) {
+        double dv = v - v_prev;
+        double max_dv = amax * dt;
+
+        if (dv > max_dv) dv = max_dv;
+        if (dv < -max_dv) dv = -max_dv;
+
+        return v_prev + dv;
+    };
+
+    vx_w = rateLimit(vx_w, vx_prev, amax_xy);
+    vy_w = rateLimit(vy_w, vy_prev, amax_xy);
+    vz   = rateLimit(vz,   vz_prev, amax_z);
+    wz   = rateLimit(wz,   wz_prev, amax_yaw);
+
+    // salva stato
+    vx_prev = vx_w;
+    vy_prev = vy_w;
+    vz_prev = vz;
+    wz_prev = wz;
+
+    // -----------------------
+    // WORLD → BODY
+    // -----------------------
+    double vx =  vx_w * cos(current_yaw) + vy_w * sin(current_yaw);
+    double vy = -vx_w * sin(current_yaw) + vy_w * cos(current_yaw);
+
+    // -----------------------
+    // NORMALIZZAZIONE [-1,1]
+    // -----------------------
+    double vx_n = vx / vmax;
+    double vy_n = vy / vmax;
+    double vz_n = vz / vmax;
+    double yaw_n = wz / wmax;
+
+    auto clamp = [](double v, double min, double max) {
+        return std::max(min, std::min(max, v));
+    };
+
+    vx_n = clamp(vx_n, -1.0, 1.0);
+    vy_n = clamp(vy_n, -1.0, 1.0);
+    vz_n = clamp(vz_n, -1.0, 1.0);
+    yaw_n = clamp(yaw_n, -1.0, 1.0);
+
+    // -----------------------
+    // ANGOLI (fisica)
+    // -----------------------
+    double theta_max = atan(vmax / g);
+
+    double pitch = theta_max * vx_n;
+    double roll  = theta_max * vy_n;
+
+    // -----------------------
+    // THROTTLE
+    // -----------------------
+    double throttle = T_hover + kz * vz_n;
+
+    double cos_corr = cos(roll) * cos(pitch);
+    if (cos_corr < 0.1) cos_corr = 0.1;
+
+    throttle /= cos_corr;
+    throttle = clamp(throttle, 0.0, 1.0);
+
+    // -----------------------
+    // NORMALIZZA per RC [0,1]
+    // -----------------------
+    auto to01 = [](double v) {
+        return (v + 1.0) * 0.5;
+    };
+
+    double pitch_rc = to01(pitch / theta_max);
+    double roll_rc  = to01(roll  / theta_max);
+    double yaw_rc   = to01(yaw_n);
+    double thr_rc   = throttle;
+
+    // -----------------------
+    // PWM CRSF
+    // -----------------------
+    auto toPWM = [](double v) {
+        return (uint16_t)(172 + v * 1640);
+    };
+
+    ch[0] = toPWM(pitch_rc);
+    ch[1] = toPWM(roll_rc);
+    ch[2] = toPWM(thr_rc);
+    ch[3] = toPWM(yaw_rc);
+
+    // ARM
+    ch[4] = arm ? 1811 : 172;
+
+    // AUX
+    auto aux = [&](double v) {
+        v = clamp(v, -1.0, 1.0);
+        return (uint16_t)(172 + (v + 1.0) * 820);
+    };
+
+    ch[5] = aux(ch5);
+    ch[6] = aux(ch6);
+    ch[7] = aux(ch7);
+
     return ch;
 }
+  
 
 vector<uint8_t> packChannels(const vector<uint16_t> &ch) {
     vector<uint8_t> payload(22, 0);

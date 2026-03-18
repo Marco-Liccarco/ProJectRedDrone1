@@ -34,7 +34,9 @@ Twist readTwist(const string &filename);
 // LOGICA CRSF
 // -----------------------
 // Converte Twist + stato ARM in 16 canali CRSF a 11 bit
-vector<uint16_t> twistToChannels(const Twist &t, bool arm);
+//vector<uint16_t> twistToChannels(const Twist &t, bool arm);
+vector<uint16_t> twistToChannels(const Twist &t,double vmax,double wmax,double current_yaw,double dt,bool arm,double ch5,double ch6, double ch7);
+
 
 // Impacchetta i 16 canali (11 bit l'uno) in un buffer di 22 byte (standard CRSF)
 vector<uint8_t> packChannels(const vector<uint16_t> &ch);
